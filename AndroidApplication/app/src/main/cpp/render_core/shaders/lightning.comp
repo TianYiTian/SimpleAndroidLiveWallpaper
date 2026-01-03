@@ -1,0 +1,416 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+// 闪电段数据结构 (40 bytes, std430 对齐为 8)
+struct LightningSegment {
+    vec2 startPos;          // 起点位置
+    vec2 endPos;            // 终点位置
+    float lifetime;         // 生命周期 [0.0-0.5s, -1.0=失效]
+    float width;            // 宽度
+    float intensity;        // 亮度强度
+    float branchLevel;      // 分支层级 [0=主干, 1-3=分支]
+    float globalProgress;   // 起点在整条闪电中的位置 [0.0-1.0]
+    float globalProgressEnd;// 终点在整条闪电中的位置
+};
+
+// SSBO 绑定 (descriptor set 1 for layer-specific)
+layout(std430, set = 1, binding = 0) buffer SegmentBuffer {
+    LightningSegment segments[];
+};
+
+layout(std430, set = 1, binding = 1) buffer StateBuffer {
+    float nextSpawnTimes[5];      // 每条闪电的下次生成时间
+    int activeSegmentCounts[5];   // 每条闪电的活跃段数
+};
+
+// Push Constants: per-frame data
+layout(push_constant) uniform PushConstants {
+    float uTime;
+    float uDeltaTime;
+} pc;
+
+// Uniform Buffer: configuration (set 1, binding 2)
+layout(std140, set = 1, binding = 2) uniform LightningConfig {
+    float uFrequency;
+    float uTrunkWidth;
+    float uBranchWidth;
+    float uTrunkLength;
+    float uBranchProb;
+    float uTurbulence;
+    float uCompensationX;
+    float uCompensationY;
+    float uBranchLengthMin;
+    float uBranchLengthMax;
+    int uIntensity;
+    int uBranchCountMin;
+    int uBranchCountMax;
+    int uMinBranchSegments;
+    int uMaxBranchDepth;
+    int _padding;
+};
+
+// 常量定义
+const float PI = 3.14159265359;
+const float MAX_ANGLE = 45.0 * PI / 180.0;
+const int MAX_SEGMENTS_PER_LIGHTNING = 8000;
+const int BRANCH_QUEUE_SIZE = 2000;
+const float X_MIN = -0.8;
+const float X_MAX = 0.8;
+const float SAFETY_MARGIN = 0.15;
+
+// ==================== 随机函数 ====================
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float hash3(vec3 p) {
+    return fract(sin(dot(p, vec3(127.1, 311.7, 74.3))) * 43758.5453);
+}
+
+// Perlin 噪声
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+
+    float a = hash(i);
+    float b = hash(i + vec2(1.0, 0.0));
+    float c = hash(i + vec2(0.0, 1.0));
+    float d = hash(i + vec2(1.0, 1.0));
+
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(a, b, u.x) + (c - a) * u.y * (1.0 - u.x) + (d - b) * u.x * u.y;
+}
+
+// ==================== 闪电生成函数 ====================
+void generateLightning(uint baseIdx, float seed) {
+    // 随机起点（屏幕上方10%区域，X轴限制在中心80%）
+    float xRange = (hash(vec2(seed, 1.0)) * 1.6 - 0.8) * uCompensationX;
+    float yRange = (0.8 + hash(vec2(seed, 1.5)) * 0.2) * uCompensationY;
+    vec2 startPos = vec2(xRange, yRange);
+
+    // 主干段数（15-20段，限制最大50段）
+    int trunkSegments = 15 + int(hash(vec2(seed, 2.0)) * 5.0);
+    float segmentLength = uTrunkLength * 2.0 * uCompensationY / float(trunkSegments);
+
+    // 初始方向: 向下,与Y轴夹角不超过45度
+    float initialAngle = (hash(vec2(seed, 2.5)) * 2.0 - 1.0) * MAX_ANGLE;
+    vec2 direction = vec2(sin(initialAngle), -cos(abs(initialAngle)));
+    vec2 currentPos = startPos;
+
+    // ===== 生成主干 =====
+    for (int i = 0; i < trunkSegments && i < 50; i++) {
+        float noiseVal = noise(currentPos * 8.0 + vec2(seed * 10.0)) - 0.5;
+        float suggestedTurn = noiseVal * (0.1 + uTurbulence * 0.7);
+        suggestedTurn = clamp(suggestedTurn, -MAX_ANGLE, MAX_ANGLE);
+
+        float currentAngle = atan(direction.x, -direction.y);
+        float newAngle = currentAngle + suggestedTurn;
+
+        // X轴自适应约束
+        float xMin = X_MIN * uCompensationX;
+        float xMax = X_MAX * uCompensationX;
+        float distToMinBound = currentPos.x - xMin;
+        float distToMaxBound = xMax - currentPos.x;
+        float safetyDistance = SAFETY_MARGIN * segmentLength;
+
+        if (distToMinBound < safetyDistance && sin(newAngle) < 0.0) {
+            newAngle = clamp(newAngle, -MAX_ANGLE * 0.3, MAX_ANGLE);
+        } else if (distToMaxBound < safetyDistance && sin(newAngle) > 0.0) {
+            newAngle = clamp(newAngle, -MAX_ANGLE, MAX_ANGLE * 0.3);
+        }
+
+        direction = vec2(sin(newAngle), -cos(newAngle));
+        vec2 endPos = currentPos + direction * segmentLength;
+        endPos.x = clamp(endPos.x, xMin, xMax);
+
+        float startProgress = float(i) / float(max(trunkSegments - 1, 1));
+        float endProgress = float(i + 1) / float(max(trunkSegments - 1, 1));
+
+        uint segIdx = baseIdx + uint(i);
+        segments[segIdx].startPos = currentPos;
+        segments[segIdx].endPos = endPos;
+        segments[segIdx].lifetime = 0.0;
+        segments[segIdx].width = uTrunkWidth;
+        segments[segIdx].intensity = 1.0;
+        segments[segIdx].branchLevel = 0.0;
+        segments[segIdx].globalProgress = startProgress;
+        segments[segIdx].globalProgressEnd = min(endProgress, 1.0);
+
+        currentPos = endPos;
+    }
+
+    // ===== 生成分支(支持递归) =====
+    int totalBranchIdx = 50;
+    const int MAX_SEGMENTS = 8000;
+
+    // 分支队列
+    int branchQueue[BRANCH_QUEUE_SIZE];
+    int queueStart = 0;
+    int queueEnd = 0;
+
+    // 将主干加入队列
+    branchQueue[queueEnd++] = int(baseIdx);
+    branchQueue[queueEnd++] = int(baseIdx) + trunkSegments;
+    branchQueue[queueEnd++] = 0;
+    branchQueue[queueEnd++] = -1;
+
+    int trunkBranchCount = 0;
+    while (queueStart < queueEnd && totalBranchIdx < MAX_SEGMENTS) {
+        int startSegIdx = branchQueue[queueStart++];
+        int endSegIdx = branchQueue[queueStart++];
+        int currentLevel = branchQueue[queueStart++];
+        int parentSegIdx = branchQueue[queueStart++];
+
+        if (currentLevel >= uMaxBranchDepth) {
+            continue;
+        }
+
+        for (int i = startSegIdx; i < endSegIdx && totalBranchIdx < MAX_SEGMENTS; i++) {
+            uint parentIdx = uint(i);
+
+            float adjustedBranchProb = uBranchProb;
+            if (currentLevel > 0) {
+                float parentRemainingProgress = 1.0 - segments[parentIdx].globalProgress;
+                adjustedBranchProb = parentRemainingProgress * uBranchProb;
+            }
+
+            if (hash(vec2(seed, float(i) * 1.37 + float(currentLevel) * 29.13)) >= adjustedBranchProb) {
+                continue;
+            }
+
+            if (currentLevel == 0) {
+                trunkBranchCount++;
+            }
+
+            vec2 branchStart = mix(segments[parentIdx].startPos, segments[parentIdx].endPos, 0.5);
+            vec2 parentDir = normalize(segments[parentIdx].endPos - segments[parentIdx].startPos);
+            float parentAngle = atan(parentDir.x, -parentDir.y);
+            float parentProgress = segments[parentIdx].globalProgress;
+            float remainingProgress = 1.0 - parentProgress;
+
+            float randValue = hash(vec2(seed, float(i) * 2.71 + float(currentLevel) * 31.41));
+            int numBranches = uBranchCountMin + int(randValue * float(uBranchCountMax - uBranchCountMin + 1));
+            numBranches = min(numBranches, uBranchCountMax);
+
+            int thisBranchSetStart = totalBranchIdx;
+
+            for (int b = 0; b < numBranches && totalBranchIdx < MAX_SEGMENTS; b++) {
+                float side = (b % 2 == 0) ? -1.0 : 1.0;
+                float angleRange = hash(vec2(seed, float(i * 10 + b) * 3.17 + float(currentLevel) * 41.59));
+                float branchAngleOffset = side * (angleRange * MAX_ANGLE * 0.7 + MAX_ANGLE * 0.3);
+                float branchAngle = parentAngle + branchAngleOffset;
+                vec2 branchDir = vec2(sin(branchAngle), -cos(branchAngle));
+
+                float lengthScale = uBranchLengthMin + hash(vec2(seed, float(i * 10 + b) * 5.23 + float(currentLevel) * 53.97)) * (uBranchLengthMax - uBranchLengthMin);
+                int branchLength = int(float(trunkSegments) * remainingProgress * lengthScale);
+
+                if (branchLength < uMinBranchSegments) {
+                    continue;
+                }
+
+                branchLength = min(branchLength, (MAX_SEGMENTS - totalBranchIdx) / max(numBranches - b, 1));
+                if (branchLength < uMinBranchSegments) {
+                    break;
+                }
+
+                float branchSegLength = segmentLength * 0.7;
+                vec2 branchPos = branchStart;
+                int thisBranchStart = totalBranchIdx;
+
+                for (int j = 0; j < branchLength && totalBranchIdx < MAX_SEGMENTS; j++) {
+                    float branchNoise = noise(branchPos * 10.0 + vec2(seed * 20.0 + float(totalBranchIdx))) - 0.5;
+                    float branchTurn = branchNoise * (0.08 + uTurbulence * 0.52);
+                    branchTurn = clamp(branchTurn, -MAX_ANGLE, MAX_ANGLE);
+
+                    float currentBranchAngle = atan(branchDir.x, -branchDir.y);
+                    float newBranchAngle = currentBranchAngle + branchTurn;
+                    branchDir = vec2(sin(newBranchAngle), -cos(newBranchAngle));
+
+                    vec2 branchEnd = branchPos + branchDir * branchSegLength;
+
+                    uint segIdx = baseIdx + uint(totalBranchIdx);
+                    segments[segIdx].startPos = branchPos;
+                    segments[segIdx].endPos = branchEnd;
+                    segments[segIdx].lifetime = 0.0;
+                    segments[segIdx].width = uBranchWidth * pow(0.8, float(currentLevel + 1));
+
+                    float branchRelativeStart = float(j) / float(max(branchLength - 1, 1));
+                    float branchRelativeEnd = float(j + 1) / float(max(branchLength - 1, 1));
+                    float levelDecay = pow(0.85, float(currentLevel + 1));
+                    float branchIntensity = levelDecay * (1.0 - branchRelativeStart * 0.3);
+                    segments[segIdx].intensity = branchIntensity;
+                    segments[segIdx].branchLevel = float(currentLevel + 1);
+
+                    float branchProgressStart = parentProgress + branchRelativeStart * remainingProgress * lengthScale;
+                    float branchProgressEnd = parentProgress + branchRelativeEnd * remainingProgress * lengthScale;
+                    segments[segIdx].globalProgress = clamp(branchProgressStart, 0.0, 1.0);
+                    segments[segIdx].globalProgressEnd = clamp(branchProgressEnd, 0.0, 1.0);
+
+                    branchPos = branchEnd;
+                    totalBranchIdx++;
+                }
+
+                if (queueEnd + 4 < BRANCH_QUEUE_SIZE && branchLength >= uMinBranchSegments) {
+                    branchQueue[queueEnd++] = int(baseIdx) + thisBranchStart;
+                    branchQueue[queueEnd++] = int(baseIdx) + totalBranchIdx;
+                    branchQueue[queueEnd++] = currentLevel + 1;
+                    branchQueue[queueEnd++] = 0;
+                }
+            }
+        }
+
+        // 保底分支机制：确保主干至少有3个分支点
+        if (currentLevel == 0 && trunkBranchCount < 3 && totalBranchIdx < MAX_SEGMENTS) {
+            int oneThird = (endSegIdx - startSegIdx) / 3 + startSegIdx;
+            int twoThirds = (endSegIdx - startSegIdx) * 2 / 3 + startSegIdx;
+            int middleRange = twoThirds - oneThird;
+
+            int neededCount = 3 - trunkBranchCount;
+            int guaranteedCount = min(neededCount, (middleRange >= 4) ? 3 : 2);
+
+            int guaranteedIndices[3];
+            if (guaranteedCount == 3) {
+                guaranteedIndices[0] = oneThird + middleRange / 4;
+                guaranteedIndices[1] = oneThird + middleRange / 2;
+                guaranteedIndices[2] = oneThird + middleRange * 3 / 4;
+            } else if (guaranteedCount == 2) {
+                guaranteedIndices[0] = oneThird + middleRange / 3;
+                guaranteedIndices[1] = oneThird + middleRange * 2 / 3;
+                guaranteedIndices[2] = -1;
+            } else if (guaranteedCount == 1) {
+                guaranteedIndices[0] = oneThird + middleRange / 2;
+                guaranteedIndices[1] = -1;
+                guaranteedIndices[2] = -1;
+            } else {
+                guaranteedIndices[0] = -1;
+                guaranteedIndices[1] = -1;
+                guaranteedIndices[2] = -1;
+            }
+
+            for (int g = 0; g < guaranteedCount && totalBranchIdx < MAX_SEGMENTS; g++) {
+                int guaranteedSegIdx = guaranteedIndices[g];
+                if (guaranteedSegIdx < startSegIdx || guaranteedSegIdx >= endSegIdx) {
+                    continue;
+                }
+
+                uint parentIdx = uint(guaranteedSegIdx);
+                vec2 gBranchStart = mix(segments[parentIdx].startPos, segments[parentIdx].endPos, 0.5);
+                vec2 gParentDir = normalize(segments[parentIdx].endPos - segments[parentIdx].startPos);
+                float gParentAngle = atan(gParentDir.x, -gParentDir.y);
+                float gParentProgress = segments[parentIdx].globalProgress;
+                float gRemainingProgress = 1.0 - gParentProgress;
+
+                float randValue = hash(vec2(seed, float(guaranteedSegIdx) * 2.71 + 999.0));
+                int numBranches = uBranchCountMin + int(randValue * float(uBranchCountMax - uBranchCountMin + 1));
+                numBranches = min(numBranches, uBranchCountMax);
+
+                for (int b = 0; b < numBranches && totalBranchIdx < MAX_SEGMENTS; b++) {
+                    float side = (b % 2 == 0) ? -1.0 : 1.0;
+                    float angleRange = hash(vec2(seed, float(guaranteedSegIdx * 10 + b) * 3.17 + 888.0));
+                    float branchAngleOffset = side * (angleRange * MAX_ANGLE * 0.7 + MAX_ANGLE * 0.3);
+                    float branchAngle = gParentAngle + branchAngleOffset;
+                    vec2 branchDir = vec2(sin(branchAngle), -cos(branchAngle));
+
+                    float lengthScale = uBranchLengthMin + hash(vec2(seed, float(guaranteedSegIdx * 10 + b) * 5.23 + 777.0)) * (uBranchLengthMax - uBranchLengthMin);
+                    int branchLength = int(float(endSegIdx - startSegIdx) * gRemainingProgress * lengthScale);
+
+                    if (branchLength < uMinBranchSegments) {
+                        continue;
+                    }
+
+                    branchLength = min(branchLength, (MAX_SEGMENTS - totalBranchIdx) / max(numBranches - b, 1));
+                    if (branchLength < uMinBranchSegments) {
+                        break;
+                    }
+
+                    float gSegmentLength = uTrunkLength * 2.0 * uCompensationY / float(endSegIdx - startSegIdx);
+                    float branchSegLength = gSegmentLength * 0.7;
+                    vec2 branchPos = gBranchStart;
+                    int thisBranchStart = totalBranchIdx;
+
+                    for (int j = 0; j < branchLength && totalBranchIdx < MAX_SEGMENTS; j++) {
+                        float branchNoise = noise(branchPos * 10.0 + vec2(seed * 20.0 + float(totalBranchIdx))) - 0.5;
+                        float branchTurn = branchNoise * (0.08 + uTurbulence * 0.52);
+                        branchTurn = clamp(branchTurn, -MAX_ANGLE, MAX_ANGLE);
+
+                        float currentBranchAngle = atan(branchDir.x, -branchDir.y);
+                        float newBranchAngle = currentBranchAngle + branchTurn;
+                        branchDir = vec2(sin(newBranchAngle), -cos(newBranchAngle));
+
+                        vec2 branchEnd = branchPos + branchDir * branchSegLength;
+
+                        uint segIdx = baseIdx + uint(totalBranchIdx);
+                        segments[segIdx].startPos = branchPos;
+                        segments[segIdx].endPos = branchEnd;
+                        segments[segIdx].lifetime = 0.0;
+                        segments[segIdx].width = uBranchWidth * pow(0.8, float(currentLevel + 1));
+
+                        float branchRelativeStart = float(j) / float(max(branchLength - 1, 1));
+                        float branchRelativeEnd = float(j + 1) / float(max(branchLength - 1, 1));
+                        float levelDecay = pow(0.85, float(currentLevel + 1));
+                        float branchIntensity = levelDecay * (1.0 - branchRelativeStart * 0.3);
+                        segments[segIdx].intensity = branchIntensity;
+                        segments[segIdx].branchLevel = float(currentLevel + 1);
+
+                        float branchProgressStart = gParentProgress + branchRelativeStart * gRemainingProgress * lengthScale;
+                        float branchProgressEnd = gParentProgress + branchRelativeEnd * gRemainingProgress * lengthScale;
+                        segments[segIdx].globalProgress = clamp(branchProgressStart, 0.0, 1.0);
+                        segments[segIdx].globalProgressEnd = clamp(branchProgressEnd, 0.0, 1.0);
+
+                        branchPos = branchEnd;
+                        totalBranchIdx++;
+                    }
+
+                    if (queueEnd + 4 < BRANCH_QUEUE_SIZE && branchLength >= uMinBranchSegments) {
+                        branchQueue[queueEnd++] = int(baseIdx) + thisBranchStart;
+                        branchQueue[queueEnd++] = int(baseIdx) + totalBranchIdx;
+                        branchQueue[queueEnd++] = currentLevel + 1;
+                        branchQueue[queueEnd++] = 0;
+                    }
+                }
+            }
+            trunkBranchCount = 3;
+        }
+    }
+
+    // 填充剩余段为失效状态
+    for (int i = totalBranchIdx; i < MAX_SEGMENTS; i++) {
+        uint segIdx = baseIdx + uint(i);
+        segments[segIdx].lifetime = -1.0;
+        segments[segIdx].intensity = 0.0;
+        segments[segIdx].globalProgress = 0.0;
+        segments[segIdx].globalProgressEnd = 0.0;
+    }
+}
+
+void main() {
+    uint globalIdx = gl_GlobalInvocationID.x;
+    if (globalIdx >= segments.length()) return;
+
+    LightningSegment seg = segments[globalIdx];
+
+    // ===== 生命周期更新 =====
+    if (seg.lifetime >= 0.0 && seg.lifetime < 10.0) {
+        seg.lifetime += pc.uDeltaTime;
+
+        if (seg.lifetime > 0.5) {
+            seg.lifetime = -1.0;
+            seg.intensity = 0.0;
+        }
+
+        segments[globalIdx] = seg;
+    }
+
+    // ===== 新闪电生成检测 =====
+    uint lightningIdx = globalIdx / uint(MAX_SEGMENTS_PER_LIGHTNING);
+    if (lightningIdx < 5u && globalIdx % uint(MAX_SEGMENTS_PER_LIGHTNING) == 0u && lightningIdx < uint(uIntensity)) {
+        if (pc.uTime >= nextSpawnTimes[lightningIdx]) {
+            float seed = pc.uTime + float(lightningIdx) * 1000.0;
+            generateLightning(lightningIdx * uint(MAX_SEGMENTS_PER_LIGHTNING), seed);
+
+            float jitter = hash(vec2(pc.uTime, float(lightningIdx))) * 0.5 - 0.25;
+            nextSpawnTimes[lightningIdx] = pc.uTime + uFrequency + jitter;
+        }
+    }
+}

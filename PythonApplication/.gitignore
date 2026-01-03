@@ -1,0 +1,75 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Serena and Claude - AI 助手私有目录
+.serena/
+.claude/
+
+# Build artifacts
+build/
+dist/
+cpp/build/
+*.dylib
+*.dll
+*.so
+
+# Logs
+*.log
+aqtinstall.log
+
+# 敏感文件 - 绝对不能上传！
+*.key
+*.pem
+*.env
+*secret*
+*password*
+
+# 测试文件
+*.lwp
+test_*.py
+tests/__pycache__/
+
+# Qt
+*.qmlc
+*.jsc
+
+# Temporary files
+*.tmp
+*.bak
+*.swp

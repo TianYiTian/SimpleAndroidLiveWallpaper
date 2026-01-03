@@ -1,0 +1,174 @@
+# LiveWallPaper Project - Root .gitignore
+
+# ======================
+# IDE & Editors
+# ======================
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ======================
+# macOS
+# ======================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# ======================
+# Windows
+# ======================
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ======================
+# Linux
+# ======================
+*~
+.directory
+
+# ======================
+# Git & Version Control
+# ======================
+*.orig
+*.rej
+*.patch
+
+# ======================
+# Build Artifacts
+# ======================
+build/
+dist/
+out/
+*.log
+
+# ======================
+# Android Specific
+# ======================
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+.gradle/
+.cxx/
+.externalNativeBuild
+*.iml
+local.properties
+gen/
+release/
+proguard/
+.navigation/
+captures/
+google-services.json
+freeline.py
+freeline/
+freeline_project_description.json
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots
+fastlane/test_output
+fastlane/readme.md
+vcs.xml
+lint/intermediates/
+lint/generated/
+lint/outputs/
+lint/tmp/
+*.hprof
+*.jks
+*.keystore
+deploymentTargetDropDown.xml
+render.experimental.xml
+misc.xml
+
+# ======================
+# Python Specific
+# ======================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+.venv/
+venv/
+ENV/
+env/
+
+# ======================
+# Qt Specific
+# ======================
+*.qmlc
+*.jsc
+
+# ======================
+# AI Assistant Directories
+# ======================
+.serena/
+.claude/
+
+# ======================
+# Sensitive Files - DO NOT COMMIT!
+# ======================
+*.key
+*.pem
+*.secret
+*.env
+*password*
+*secret*
+lwp.key
+
+# ======================
+# Temporary & Backup Files
+# ======================
+*.tmp
+*.bak
+*.backup
+*.backup2
+*.backup3
+*.old
+*.cache
+
+# ======================
+# Project Specific
+# ======================
+# LWP test files (uncomment if you don't want to commit test .lwp files)
+# *.lwp
+
+# Compiled shader cache
+*.spv.cache
+
+# Platform logs
+platform_*.log
+vulkan_*.log

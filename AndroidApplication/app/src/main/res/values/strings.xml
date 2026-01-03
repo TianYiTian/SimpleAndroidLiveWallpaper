@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">LiveWallpaperApplication</string>
+    <string name="wallpaper_description">测试动态壁纸 - 红色圆形</string>
+    <string name="vulkan_wallpaper_description">测试动态壁纸 - Vulkan（阶段1：清屏）</string>
+</resources>
